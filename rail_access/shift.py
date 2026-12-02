@@ -2,12 +2,69 @@
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
+from datetime import datetime, timedelta
+from enum import Enum
 from threading import RLock
 
 from .ledger import Ledger, SectionStatus, Signal, Snapshot
-from .permits import CrewPhase, Permit, PermitPhase, inventory
+from .permits import Crew, CrewPhase, Permit, PermitPhase, inventory
 from .topology import Isolation
 from .transfers import Transfer, TransferPhase
+
+
+class ReservationPhase(str, Enum):
+    BOOKED = 'booked'
+    PUBLISHED = 'published'
+    STARTED = 'started'
+    MISSED = 'missed'
+
+
+@dataclass
+class Reservation:
+    reference: str
+    candidates: tuple[datetime, ...]
+    duration: timedelta
+    crew: Crew
+    published_at: datetime | None = None
+    started_at: datetime | None = None
+    permit: str | None = None
+
+    def __post_init__(self):
+        if not self.reference:
+            raise ValueError('reservation reference is required')
+        if any(not isinstance(moment, datetime) or moment.utcoffset() is None
+               for moment in self.candidates):
+            raise ValueError('candidate starts must be timezone-aware datetimes')
+        self.candidates = tuple(sorted(set(self.candidates)))
+        if not self.candidates:
+            raise ValueError('at least one candidate start is required')
+        if not isinstance(self.duration, timedelta) or self.duration <= timedelta(0):
+            raise ValueError('job duration must be a positive timedelta')
+        if not isinstance(self.crew, Crew):
+            raise ValueError('a single crew with sections and tools is required')
+
+    @property
+    def sections(self):
+        return self.crew.sections
+
+    @property
+    def last_candidate(self):
+        return self.candidates[-1]
+
+    def interval(self, start):
+        return start, start + self.duration
+
+    def is_missed(self, now):
+        return self.started_at is None and now is not None and self.last_candidate < now
+
+    def phase_at(self, now):
+        if self.started_at is not None:
+            return ReservationPhase.STARTED
+        if self.is_missed(now):
+            return ReservationPhase.MISSED
+        if self.published_at is not None:
+            return ReservationPhase.PUBLISHED
+        return ReservationPhase.BOOKED
 
 
 @dataclass(frozen=True, order=True)
@@ -43,6 +100,23 @@ class Shift:
             sections={name: SectionStatus() for name in topology.names},
         ))
 
+    def _now(self, state, cutoff):
+        if cutoff is not None:
+            return cutoff
+        return self._ledger.latest
+
+    @staticmethod
+    def _overlaps(start_a, duration_a, start_b, duration_b):
+        # Half-open intervals: overlap when each starts before the other ends.
+        return start_a < start_b + duration_b and start_b < start_a + duration_a
+
+    def _reservation_conflict(self, sections_a, start_a, duration_a,
+                              sections_b, start_b, duration_b):
+        if not self._overlaps(start_a, duration_a, start_b, duration_b):
+            return None
+        reasons = self.topology.conflicts(sections_a, sections_b)
+        return reasons[0] if reasons else None
+
     @contextmanager
     def _change(self, at, action, *subject, evidence=None):
         with self._lock:
@@ -57,6 +131,200 @@ class Shift:
     def events(self, cutoff=None):
         with self._lock:
             return self._ledger.events(cutoff)
+
+    def _live_reservations(self, state, now):
+        return [reservation for reservation in state.reservations.values()
+                if reservation.started_at is None and not reservation.is_missed(now)]
+
+    def _reservation_schedule(self, state, now, pinned=None):
+        """Backtracking assignment of one legal candidate start per live reservation.
+
+        Published starts and started jobs are fixed; reservations whose last
+        candidate has passed take no part and therefore block nothing.
+        ``pinned`` demands one extra fixed placement and reports whether the
+        rest of the live reservations can still each claim a legal slot.
+        """
+        fixed = {}
+        for key, reservation in state.reservations.items():
+            if reservation.started_at is not None:
+                fixed[key] = reservation.started_at
+            elif reservation.published_at is not None and not reservation.is_missed(now):
+                fixed[key] = reservation.published_at
+        if pinned is not None:
+            reference, start = pinned
+            if reference in fixed and fixed[reference] != start:
+                return None
+            fixed[reference] = start
+
+        chosen = dict(fixed)
+        for key, start_a in fixed.items():
+            reservation = state.reservations[key]
+            for other_key, start_b in fixed.items():
+                if other_key <= key:
+                    continue
+                other = state.reservations[other_key]
+                if self._reservation_conflict(
+                        reservation.sections, start_a, reservation.duration,
+                        other.sections, start_b, other.duration) is not None:
+                    return None
+
+        pending = [reservation for reservation in self._live_reservations(state, now)
+                   if reservation.reference not in chosen]
+
+        def domains(reservation):
+            return [moment for moment in reservation.candidates if moment >= now]
+
+        def conflicts_with_any_placed(reservation, start):
+            for other in state.reservations.values():
+                other_start = chosen.get(other.reference)
+                if other_start is None or other.reference == reservation.reference:
+                    continue
+                if self._reservation_conflict(
+                        reservation.sections, start, reservation.duration,
+                        other.sections, other_start, other.duration) is not None:
+                    return True
+            return False
+
+        def search(remaining):
+            if not remaining:
+                return True
+            # 不修改调用方的列表：按候选数（MRV）选一个分支预约，其余原样下传。
+            index = min(range(len(remaining)),
+                        key=lambda i: len(domains(remaining[i])))
+            reservation = remaining[index]
+            rest = remaining[:index] + remaining[index + 1:]
+            for start in domains(reservation):
+                if conflicts_with_any_placed(reservation, start):
+                    continue
+                chosen[reservation.reference] = start
+                if search(rest):
+                    return True
+                del chosen[reservation.reference]
+            return False
+
+        return chosen if search(list(pending)) else None
+
+    def book_reservation(self, at, reference, candidates, duration, sections, tools=None):
+        """Accept a booking only while every live reservation keeps a legal slot."""
+        reservation = Reservation(reference, tuple(candidates), duration,
+                                  Crew(sections, tools or {}))
+        with self._change(at, 'reservation_booked', reference) as state:
+            if reference in state.reservations:
+                raise ValueError(f'duplicate reservation {reference}')
+            now = self._now(state, None)
+            if now is not None and reservation.last_candidate < now:
+                raise Blocked([Blocker('reservation_missed', reference)])
+            state.reservations[reference] = reservation
+            if self._reservation_schedule(state, now) is None:
+                raise Blocked([Blocker('reservation_overbooked', reference)])
+        return deepcopy(reservation)
+
+    def publish_schedule(self, at):
+        """Fix a concrete start for every booked reservation at once.
+
+        Issued starts become crew instructions: later bookings can never move
+        them, and a re-publish never rewrites a start already sent out.
+        """
+        with self._lock:
+            state = self._ledger.snapshot()
+            now = self._now(state, None)
+            schedule = self._reservation_schedule(state, now)
+            if schedule is None:
+                raise Blocked([Blocker('reservation_overbooked', 'schedule')])
+            published = {
+                reference: start for reference, start in schedule.items()
+                if state.reservations[reference].started_at is None
+                and state.reservations[reference].published_at is None
+            }
+            if not published:
+                return {}
+            with self._change(at, 'reservation_schedule_published', 'schedule') as record:
+                for reference, start in published.items():
+                    record.reservations[reference].published_at = start
+            return dict(published)
+
+    def start_reservation(self, at, reference, start=None):
+        """Re-check scheduling and site access, then permit the crew on site.
+
+        A refusal raises before any event is recorded, so the reservation,
+        the site state and the successful event history all stay untouched.
+        """
+        with self._lock:
+            state = self._ledger.snapshot()
+            if reference not in state.reservations:
+                raise KeyError(reference)
+            reservation = state.reservations[reference]
+            if reservation.started_at is not None:
+                raise Blocked([Blocker('reservation_already_started', reference)])
+            if reservation.is_missed(at):
+                raise Blocked([Blocker('reservation_missed', reference)])
+            if reservation.published_at is not None:
+                if start is None:
+                    start = reservation.published_at
+                elif start != reservation.published_at:
+                    raise Blocked([Blocker('reservation_published_time_locked', reference)])
+            if start is None:
+                raise ValueError('a concrete start is required before work can begin')
+            if start not in reservation.candidates:
+                raise ValueError('start must be one of the original candidate times')
+            if start != at:
+                raise Blocked([Blocker('reservation_wrong_time', reference)])
+            if reference in state.permits:
+                raise ValueError(f'duplicate permit {reference}')
+            blockers = []
+            if self._reservation_schedule(state, at, (reference, start)) is None:
+                blockers.append(Blocker('reservation_overbooked', reference))
+            blockers.extend(self._isolation_blockers(state, reservation.sections))
+            blockers.extend(self._claims(state, reservation.sections, permit=reference))
+            blockers.extend(self._evidence_blockers(state, reservation.sections, reference))
+            require_clear(blockers)
+
+            with self._change(at, 'permit_granted', reference) as granted:
+                granted.permits[reference] = Permit(
+                    {'crew': deepcopy(reservation.crew)})
+            with self._change(at, 'crew_entered', reference, 'crew') as entered:
+                team = entered.permits[reference].crews['crew']
+                team.phase = CrewPhase.ON_SITE
+                self._invalidate(entered, team.sections)
+                for name in team.sections:
+                    entered.sections[name].pending_handover.add(reference)
+            with self._change(at, 'reservation_started', reference) as started:
+                record = started.reservations[reference]
+                record.started_at = start
+                record.permit = reference
+            return start
+
+    def reservation(self, reference, cutoff=None):
+        with self._lock:
+            state = self.snapshot(cutoff)
+            if reference not in state.reservations:
+                raise KeyError(reference)
+            return deepcopy(state.reservations[reference])
+
+    def reservations(self, cutoff=None):
+        with self._lock:
+            return deepcopy(self.snapshot(cutoff).reservations)
+
+    def reservation_status(self, reference, cutoff=None):
+        with self._lock:
+            state = self.snapshot(cutoff)
+            if reference not in state.reservations:
+                raise KeyError(reference)
+            now = self._now(state, cutoff)
+            return state.reservations[reference].phase_at(now)
+
+    def reservation_fulfillable(self, reference, cutoff=None):
+        with self._lock:
+            state = self.snapshot(cutoff)
+            if reference not in state.reservations:
+                raise KeyError(reference)
+            reservation = state.reservations[reference]
+            now = self._now(state, cutoff)
+            if reservation.started_at is not None:
+                return True
+            if reservation.is_missed(now):
+                return False
+            return self._reservation_schedule(state, now) is not None
 
     def _isolation_blockers(self, state, sections):
         zones = {self.topology.require(name).isolation_zone for name in sections}

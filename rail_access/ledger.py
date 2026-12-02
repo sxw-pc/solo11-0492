@@ -27,6 +27,7 @@ class Snapshot:
     transfers: dict = field(default_factory=dict)
     isolation: dict[str, Isolation] = field(default_factory=dict)
     sections: dict[str, SectionStatus] = field(default_factory=dict)
+    reservations: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -57,6 +58,10 @@ class Ledger:
         self._events.append(Event(len(self._events) + 1, at, action, subject, evidence))
         self._times.append(at)
         self._states.append(saved)
+
+    @property
+    def latest(self):
+        return self._times[-1] if self._times else None
 
     def _end(self, cutoff):
         if cutoff is None:
