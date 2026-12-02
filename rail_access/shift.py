@@ -4,10 +4,10 @@ from copy import deepcopy
 from dataclasses import dataclass
 from threading import RLock
 
-from .ledger import Ledger, SectionStatus, Signal, Snapshot
+from .ledger import Ledger, PackageCustody, SectionStatus, Signal, Snapshot
 from .permits import CrewPhase, Permit, PermitPhase, inventory
 from .topology import Isolation
-from .transfers import Transfer, TransferPhase
+from .transfers import Transfer, TransferPhase, pack_parcels
 
 
 @dataclass(frozen=True, order=True)
@@ -32,6 +32,18 @@ def require_clear(blockers):
 def require_evidence(evidence):
     if not isinstance(evidence, str) or not evidence.strip():
         raise ValueError('evidence is required')
+
+
+@dataclass(frozen=True)
+class PackageStanding:
+    """Clerk-facing standing of one sealed package at a cutoff."""
+    seal: str
+    instruction: str
+    section: str
+    items: tuple[str, ...]
+    batches: frozenset[str]
+    held: bool
+    issued_to: str | None = None
 
 
 class Shift:
@@ -194,6 +206,45 @@ class Shift:
             state.transfers[instruction] = Transfer(permit, route, materials)
             self._invalidate(state, route)
 
+    @staticmethod
+    def _consigned_items(state):
+        taken = {}
+        for key, candidate in state.transfers.items():
+            if candidate.phase == TransferPhase.CLOSED:
+                continue
+            for package in candidate.packages:
+                for parcel in package.parcels:
+                    taken[parcel.item] = key
+        return taken
+
+    def dispatch_sealed(self, at, instruction, permit, route, materials,
+                        parcels, seals, capacity):
+        route = self.topology.route(route)
+        if not instruction or not isinstance(materials, str) or not materials.strip():
+            raise ValueError('instruction and materials are required')
+        parcels = tuple(parcels)
+        packages = pack_parcels(parcels, seals, capacity)
+        with self._change(at, 'transfer_dispatched', instruction, permit) as state:
+            if instruction in state.transfers:
+                raise ValueError(f'duplicate instruction {instruction}')
+            if packages is not None and any(
+                    package.seal in state.packages for package in packages):
+                raise ValueError('seal already in use')
+            blockers = self._dispatch_blockers(state, permit, route)
+            taken = self._consigned_items(state)
+            blockers.extend(Blocker('item_already_consigned', parcel.item, taken[parcel.item])
+                            for parcel in parcels if parcel.item in taken)
+            blockers.extend(Blocker('batch_recalled', batch)
+                            for batch in sorted({parcel.batch for parcel in parcels}
+                                                & set(state.recalls)))
+            if packages is None:
+                blockers.append(Blocker('packing_infeasible', instruction))
+            require_clear(blockers)
+            state.transfers[instruction] = Transfer(permit, route, materials, packages=packages)
+            for package in packages:
+                state.packages[package.seal] = PackageCustody(instruction, package.seal)
+            self._invalidate(state, route)
+
     def reroute(self, at, instruction, route):
         route = self.topology.route(route)
         with self._change(at, 'transfer_rerouted', instruction) as state:
@@ -204,12 +255,25 @@ class Shift:
             self._invalidate(state, transfer.footprint | set(route))
             transfer.route = route
 
-    def confirm_arrival(self, at, instruction, receipt):
+    def confirm_arrival(self, at, instruction, receipt, section=None, seals=None):
         require_evidence(receipt)
         with self._change(at, 'transfer_arrived', instruction, evidence=receipt) as state:
             transfer = state.transfers[instruction]
             if transfer.phase != TransferPhase.DISPATCHED:
                 raise Blocked([Blocker('transfer_not_in_transit', instruction)])
+            if transfer.packages:
+                blockers = []
+                if section != transfer.route[-1]:
+                    blockers.append(Blocker('receipt_section_mismatch',
+                                            section or '', transfer.route[-1]))
+                expected = frozenset(package.seal for package in transfer.packages)
+                if frozenset(seals or ()) != expected:
+                    blockers.append(Blocker('seal_report_mismatch', instruction))
+                require_clear(blockers)
+                for package in transfer.packages:
+                    state.packages[package.seal].section = transfer.route[-1]
+            elif section is not None or seals is not None:
+                raise ValueError('plain transfers are received by receipt alone')
             self._invalidate(state, transfer.footprint)
             transfer.receipt = receipt
             transfer.phase = TransferPhase.ARRIVED
@@ -222,6 +286,65 @@ class Shift:
                 raise Blocked([Blocker('transfer_not_arrived', instruction)])
             self._invalidate(state, transfer.footprint)
             transfer.phase = TransferPhase.CLOSED
+
+    def recall_batch(self, at, batch, notice):
+        require_evidence(notice)
+        if not isinstance(batch, str) or not batch.strip():
+            raise ValueError('batch is required')
+        with self._change(at, 'batch_recalled', batch, evidence=notice) as state:
+            state.recalls[batch] = notice
+
+    @staticmethod
+    def _sealed_package(state, custody):
+        transfer = state.transfers[custody.instruction]
+        return next(package for package in transfer.packages
+                    if package.seal == custody.seal)
+
+    def issue_package(self, at, seal, crew):
+        if not isinstance(crew, str) or not crew.strip():
+            raise ValueError('receiving crew is required')
+        with self._change(at, 'package_issued', seal, crew) as state:
+            custody = state.packages[seal]
+            blockers = []
+            if custody.section is None:
+                blockers.append(Blocker('package_not_received', seal, custody.instruction))
+            elif custody.issued_to is not None:
+                blockers.append(Blocker('package_already_issued', seal, custody.issued_to))
+            else:
+                recalled = self._sealed_package(state, custody).batches & set(state.recalls)
+                blockers.extend(Blocker('batch_recalled', batch, seal)
+                                for batch in sorted(recalled))
+            require_clear(blockers)
+            custody.issued_to = crew
+
+    def _standing(self, state, custody):
+        package = self._sealed_package(state, custody)
+        return PackageStanding(
+            seal=custody.seal,
+            instruction=custody.instruction,
+            section=custody.section,
+            items=tuple(parcel.item for parcel in package.parcels),
+            batches=package.batches,
+            held=bool(package.batches & set(state.recalls)),
+            issued_to=custody.issued_to,
+        )
+
+    def stock_packages(self, cutoff=None):
+        """Sealed packages signed into a work area and not yet released to a crew."""
+        state = self.snapshot(cutoff)
+        return tuple(sorted(
+            (self._standing(state, custody) for custody in state.packages.values()
+             if custody.section is not None and custody.issued_to is None),
+            key=lambda standing: standing.seal))
+
+    def pending_recoveries(self, cutoff=None):
+        """Issued packages later recalled; they stay on the receiving crew's name."""
+        state = self.snapshot(cutoff)
+        return tuple(sorted(
+            (self._standing(state, custody) for custody in state.packages.values()
+             if custody.issued_to is not None
+             and self._sealed_package(state, custody).batches & set(state.recalls)),
+            key=lambda standing: standing.seal))
 
     def _handover_blockers(self, state, section):
         blockers = self._claims(state, (section,), reservations=False)

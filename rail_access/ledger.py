@@ -22,11 +22,22 @@ class SectionStatus:
 
 
 @dataclass
+class PackageCustody:
+    """Where one sealed package stands in the handover chain."""
+    instruction: str
+    seal: str
+    section: str | None = None
+    issued_to: str | None = None
+
+
+@dataclass
 class Snapshot:
     permits: dict = field(default_factory=dict)
     transfers: dict = field(default_factory=dict)
     isolation: dict[str, Isolation] = field(default_factory=dict)
     sections: dict[str, SectionStatus] = field(default_factory=dict)
+    recalls: dict[str, str] = field(default_factory=dict)
+    packages: dict[str, PackageCustody] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
