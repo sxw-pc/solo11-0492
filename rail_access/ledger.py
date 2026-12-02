@@ -6,6 +6,7 @@ from datetime import datetime
 from enum import Enum
 
 from .topology import Isolation
+from .walk import WalkBook
 
 
 class Signal(str, Enum):
@@ -27,6 +28,7 @@ class Snapshot:
     transfers: dict = field(default_factory=dict)
     isolation: dict[str, Isolation] = field(default_factory=dict)
     sections: dict[str, SectionStatus] = field(default_factory=dict)
+    walk: WalkBook = field(default_factory=WalkBook)
 
 
 @dataclass(frozen=True)
