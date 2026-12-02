@@ -4,10 +4,13 @@ from copy import deepcopy
 from dataclasses import dataclass
 from threading import RLock
 
-from .ledger import Ledger, SectionStatus, Signal, Snapshot
+from .ledger import Ledger, SectionStatus, Signal, Snapshot, check_time
 from .permits import CrewPhase, Permit, PermitPhase, inventory
 from .topology import Isolation
 from .transfers import Transfer, TransferPhase
+from .review import (Case, CaseOutcome, ClockVoucher, Presence, ReviewError,
+                     ReviewLogEntry, Transcript, Verdict, build_report,
+                     minimal_joint_roster)
 
 
 @dataclass(frozen=True, order=True)
@@ -42,6 +45,13 @@ class Shift:
             isolation=dict.fromkeys(topology.zones, Isolation.UNKNOWN),
             sections={name: SectionStatus() for name in topology.names},
         ))
+        self._reviews = {}
+        self._transcripts = {}
+        self._pins = {}
+        self._cases = {}
+        self._vouchers = {}
+        self._review_log = []
+        self._last_review_at = None
 
     @contextmanager
     def _change(self, at, action, *subject, evidence=None):
@@ -291,3 +301,219 @@ class Shift:
             if state.sections[section].restored:
                 raise Blocked([Blocker('already_restored', section)])
             state.sections[section].restored = True
+
+    # ------------------------------------------------------------------
+    # Post-shift review.  Review evidence is kept outside the ledger: the
+    # recorder transcripts, clock vouchers and cases never alter permits,
+    # isolation observations or the states seen at any historical cutoff.
+    # ------------------------------------------------------------------
+
+    def _review_time(self, at):
+        check_time(at)
+        if self._last_review_at is not None and at < self._last_review_at:
+            raise ReviewError('review actions must be recorded in time order')
+        self._last_review_at = at
+
+    def _review_logged(self, at, action, detail, evidence=None):
+        self._review_log.append(ReviewLogEntry(
+            len(self._review_log) + 1, at, action, tuple(detail), evidence))
+
+    def _freeze_presences(self):
+        """Build the review scope from successful ledger events only.
+
+        On-site time runs from a successful ``crew_entered`` to the matching
+        successful ``crew_cleared``.  Reservation withdrawals never count as a
+        departure, and failed tool counts leave no event so they cannot end
+        on-site time.
+        """
+        entered = {}
+        presences = {}
+        for event in self._ledger.events():
+            if event.action == 'crew_entered':
+                permit, crew = event.subject
+                entered[(permit, crew)] = event.at
+            elif event.action == 'crew_cleared':
+                permit, crew = event.subject
+                if (permit, crew) not in entered:
+                    raise ReviewError(
+                        f'crew_cleared without crew_entered for {permit}/{crew}')
+                start = entered.pop((permit, crew))
+                permit_state = self._ledger.snapshot(event.at).permits[permit]
+                team = permit_state.crews[crew]
+                sections = frozenset(team.sections)
+                zones = frozenset(self.topology.require(name).isolation_zone
+                                  for name in sections)
+                presences[(permit, crew)] = Presence(
+                    permit, crew, sections, zones, start, event.at)
+        if entered:
+            keys = ', '.join(f'{permit}/{crew}' for permit, crew in sorted(entered))
+            raise ReviewError(f'crews entered without successful clearance: {keys}')
+        return tuple(presences[key] for key in sorted(presences))
+
+    def open_review(self, at, review_id, transcripts):
+        """Freeze the review scope and register a batch of recorder transcripts."""
+        require_evidence(review_id)
+        transcripts = tuple(transcripts)
+        if not transcripts:
+            raise ReviewError('at least one transcript is required')
+        with self._lock:
+            if review_id in self._reviews:
+                raise ReviewError(f'duplicate review {review_id}')
+            seen = set()
+            for transcript in transcripts:
+                if not isinstance(transcript, Transcript):
+                    raise ReviewError('transcripts must be Transcript objects')
+                if transcript.transcript_id in seen:
+                    raise ReviewError(
+                        f'transcript {transcript.transcript_id} listed twice')
+                if transcript.transcript_id in self._transcripts:
+                    raise ReviewError(
+                        f'transcript {transcript.transcript_id} already registered')
+                if transcript.zone not in self.topology.zones:
+                    raise ReviewError(f'unknown isolation zone {transcript.zone}')
+                seen.add(transcript.transcript_id)
+            # Freezing happens before anything is committed: a scope that
+            # cannot be frozen leaves the review layer untouched.
+            presences = self._freeze_presences()
+            self._review_time(at)
+            batch = {transcript.transcript_id: transcript
+                     for transcript in transcripts}
+            self._reviews[review_id] = presences
+            self._transcripts.update(batch)
+            self._review_logged(at, 'review_opened',
+                                (review_id,) + tuple(sorted(batch)))
+            return self.review_report(review_id)
+
+    def _build_review_report(self, review_id):
+        if review_id not in self._reviews:
+            raise ReviewError(f'unknown review {review_id}')
+        return build_report(review_id, self._reviews[review_id],
+                            self._transcripts, self._pins)
+
+    def review_report(self, review_id):
+        with self._lock:
+            return self._build_review_report(review_id)
+
+    def review_presences(self, review_id):
+        with self._lock:
+            if review_id not in self._reviews:
+                raise ReviewError(f'unknown review {review_id}')
+            return tuple(self._reviews[review_id])
+
+    def file_joint_case(self, at, review_id, case_id, crews, evidence):
+        """File an "at least one of these crews was exposed" joint case.
+
+        The roster is reduced to an inclusion-minimal set: every retained
+        member must be exposed under some compatible interpretation and the
+        claim must survive every interpretation.  A case cannot name a crew
+        already confirmed exposed elsewhere, so one exposure never becomes
+        two cases.
+        """
+        require_evidence(evidence)
+        require_evidence(case_id)
+        crews = tuple(crews)
+        if not crews:
+            raise ReviewError('a joint case needs at least one crew')
+        with self._lock:
+            if case_id in self._cases:
+                raise ReviewError(f'duplicate case {case_id}')
+            report = self._build_review_report(review_id)
+            roster = minimal_joint_roster(report, crews)
+            confirmed = {outcome.member
+                         for existing in self._cases.values()
+                         for outcome in existing.outcomes
+                         if outcome.verdict == Verdict.CONFIRMED}
+            overlap = tuple(sorted(set(roster) & confirmed))
+            if overlap:
+                raise ReviewError(
+                    f'exposure already recorded under an existing case: {overlap}')
+            if any(set(existing.roster) & set(roster)
+                   for existing in self._cases.values()):
+                raise ReviewError('roster members already belong to an open case')
+            case = Case(case_id, review_id, roster, at, evidence,
+                        tuple(report.interpretations),
+                        dict(report.verdicts))
+            self._review_time(at)
+            self._cases[case_id] = case
+            self._review_logged(at, 'joint_case_filed', (case_id, review_id, roster),
+                                evidence)
+            self._apply_case_outcomes(at, case, report, None)
+            return case
+
+    def _apply_case_outcomes(self, at, case, report, voucher):
+        for member in case.roster:
+            if any(outcome.member == member for outcome in case.outcomes):
+                continue
+            verdict = report.verdict(*member)
+            if verdict in (Verdict.CONFIRMED, Verdict.RULED_OUT):
+                case.outcomes += (CaseOutcome(
+                    member, verdict, at,
+                    case.evidence if voucher is None else voucher.evidence,
+                    None if voucher is None else voucher.voucher_id),)
+                if verdict == Verdict.CONFIRMED:
+                    case.status = 'satisfied'
+
+    def register_clock_voucher(self, at, voucher_id, transcript_id, offset, evidence):
+        """Pin a transcript to one of its candidate clock offsets.
+
+        A voucher that leaves zero compatible interpretations is rejected and
+        changes nothing.  Confirmations produced by the narrowed evidence are
+        appended to the case that already covers the crew; the original
+        assertion and opening evidence stay intact.
+        """
+        require_evidence(evidence)
+        require_evidence(voucher_id)
+        with self._lock:
+            if voucher_id in self._vouchers:
+                raise ReviewError(f'duplicate voucher {voucher_id}')
+            if transcript_id not in self._transcripts:
+                raise ReviewError(f'unknown transcript {transcript_id}')
+            transcript = self._transcripts[transcript_id]
+            if offset not in transcript.offsets:
+                raise ReviewError(
+                    f'offset {offset} is not a candidate for transcript {transcript_id}')
+            if transcript_id in self._pins:
+                existing = next(voucher.voucher_id
+                                for voucher in self._vouchers.values()
+                                if voucher.transcript_id == transcript_id)
+                raise ReviewError(
+                    f'transcript {transcript_id} already pinned by voucher {existing}')
+            trial_pins = dict(self._pins)
+            trial_pins[transcript_id] = offset
+            # Compatibility depends only on transcripts and pins, not on the
+            # frozen presences, so any review report surfaces the same conflict.
+            trial_report = build_report('trial', (), self._transcripts, trial_pins)
+            if trial_report.conflict:
+                raise ReviewError(
+                    'voucher contradicts the evidence: '
+                    + '; '.join(trial_report.conflict_detail))
+            voucher = ClockVoucher(voucher_id, transcript_id, offset, at, evidence)
+            self._review_time(at)
+            self._pins = trial_pins
+            self._vouchers[voucher_id] = voucher
+            self._review_logged(at, 'clock_voucher_registered',
+                                (voucher_id, transcript_id, offset), evidence)
+            for review_id in self._reviews:
+                report = self._build_review_report(review_id)
+                for existing in self._cases.values():
+                    if existing.review_id == review_id:
+                        self._apply_case_outcomes(at, existing, report, voucher)
+            return voucher
+
+    def cases(self):
+        with self._lock:
+            return tuple(self._cases[key] for key in sorted(self._cases))
+
+    def case(self, case_id):
+        with self._lock:
+            if case_id not in self._cases:
+                raise ReviewError(f'unknown case {case_id}')
+            return self._cases[case_id]
+
+    def clock_vouchers(self):
+        with self._lock:
+            return tuple(self._vouchers[key] for key in sorted(self._vouchers))
+
+    def review_log(self):
+        with self._lock:
+            return tuple(self._review_log)
