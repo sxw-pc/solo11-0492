@@ -28,12 +28,21 @@ class Crew:
     sections: frozenset[str]
     tools: dict[str, int] = field(default_factory=dict)
     phase: CrewPhase = field(default=CrewPhase.RESERVED, init=False)
+    issued: tuple[tuple[str, str], ...] = field(default=(), init=False)
 
     def __post_init__(self):
         self.sections = frozenset(self.sections)
         self.tools = inventory(self.tools)
         if not self.sections:
             raise ValueError('crew footprint cannot be empty')
+
+    @property
+    def issued_tools(self):
+        """The physical slots this crew holds: category -> serials."""
+        result = {}
+        for category, serial in self.issued:
+            result.setdefault(category, []).append(serial)
+        return {category: tuple(serials) for category, serials in result.items()}
 
 
 @dataclass

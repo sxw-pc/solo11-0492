@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 
+from .toolstore import ToolState
 from .topology import Isolation
 
 
@@ -27,6 +28,12 @@ class Snapshot:
     transfers: dict = field(default_factory=dict)
     isolation: dict[str, Isolation] = field(default_factory=dict)
     sections: dict[str, SectionStatus] = field(default_factory=dict)
+    tools: ToolState = field(default_factory=ToolState)
+
+    @property
+    def tool_loans(self):
+        """Issued slots keyed by permit and crew, for public inspection."""
+        return dict(self.tools.loans)
 
 
 @dataclass(frozen=True)

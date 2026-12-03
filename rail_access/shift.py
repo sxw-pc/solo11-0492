@@ -6,6 +6,7 @@ from threading import RLock
 
 from .ledger import Ledger, SectionStatus, Signal, Snapshot
 from .permits import CrewPhase, Permit, PermitPhase, inventory
+from .toolstore import ToolStore
 from .topology import Isolation
 from .transfers import Transfer, TransferPhase
 
@@ -35,13 +36,18 @@ def require_evidence(evidence):
 
 
 class Shift:
-    def __init__(self, topology):
+    def __init__(self, topology, tools=None):
         self.topology = topology
+        self.tools = None if tools is None else ToolStore(tools)
+        self.physical_tools = self.tools is not None
         self._lock = RLock()
-        self._ledger = Ledger(Snapshot(
+        initial = Snapshot(
             isolation=dict.fromkeys(topology.zones, Isolation.UNKNOWN),
             sections={name: SectionStatus() for name in topology.names},
-        ))
+        )
+        if self.physical_tools:
+            initial.tools.catalog = self.tools.tools
+        self._ledger = Ledger(initial)
 
     @contextmanager
     def _change(self, at, action, *subject, evidence=None):
@@ -114,6 +120,82 @@ class Shift:
                           + self._claims(state, candidate.footprint))
             state.permits[permit] = candidate
 
+    def _tool_blockers(self, state, crew, team):
+        if not self.physical_tools or not team.tools:
+            return []
+        if self.tools.can_match(team.tools, state.tools.available()):
+            return []
+        return [Blocker('tool_unavailable', crew)]
+
+    def _select_assignments(self, state, team):
+        return self.tools.assignments(team.tools, state.tools.available())
+
+    def _remaining_after(self, state, assignment):
+        used = set(assignment)
+        return tuple(serial for serial in state.tools.available() if serial not in used)
+
+    def _fits(self, state, permit, crew, available):
+        """Whether one reserved crew's whole kit fits in ``available``."""
+        candidate = state.permits.get(permit)
+        team = None if candidate is None else candidate.crews.get(crew)
+        if team is None or team.phase != CrewPhase.RESERVED:
+            return False
+        return self.tools.can_match(team.tools, available)
+
+    def _kept(self, state, available, alternatives):
+        """Alternatives that can each still be fitted from ``available``.
+
+        Naming an alternative reserves nothing and issues nothing, so each
+        candidate is costed separately against the same remaining stock.
+        """
+        return frozenset((permit, crew) for permit, crew in set(alternatives)
+                         if self._fits(state, permit, crew, available))
+
+    def _better(self, left, right, alternatives):
+        """Whether ``left`` is a strictly better preservation outcome.
+
+        One outcome beats another only when it keeps every alternative the
+        other keeps and at least one more.  Disjoint outcomes are therefore
+        never forced to overwrite one another; ties keep the earlier,
+        stable candidate.  Equal-size overlaps fall back to the order in
+        which the desk reported the alternatives.
+        """
+        if not right <= left:
+            return False
+        if len(left) > len(right):
+            return True
+        if len(left) < len(right):
+            return False
+        order = {key: index for index, key in enumerate(alternatives)}
+        return tuple(sorted(order[key] for key in left)) < \
+            tuple(sorted(order[key] for key in right))
+
+    def _choose(self, state, permit, crew, team, alternatives):
+        """Pick this crew's assignment, preserving future crews if possible.
+
+        An assignment is rejected when another keeps a strict superset of
+        the alternatives it keeps.  Disjoint outcomes are both acceptable,
+        so the default (the earliest stable assignment) stands; the desk
+        can compare reported assignments across separate runs.
+        """
+        options = self._select_assignments(state, team)
+        if not options:
+            return (), frozenset()
+        alternatives = tuple(key for key in alternatives
+                             if tuple(key) != (permit, crew))
+        if not alternatives:
+            # An empty alternative list is a real dispatch order: nobody is
+            # to be considered next, so pick the stable first assignment.
+            return options[0], frozenset()
+        best_assignment, best_kept = options[0], \
+            self._kept(state, self._remaining_after(state, options[0]), alternatives)
+        for assignment in options[1:]:
+            kept = self._kept(state, self._remaining_after(state, assignment),
+                              alternatives)
+            if self._better(kept, best_kept, alternatives):
+                best_assignment, best_kept = assignment, kept
+        return best_assignment, best_kept
+
     def _entry_blockers(self, state, permit, crew):
         candidate = state.permits[permit]
         team = candidate.crews[crew]
@@ -124,19 +206,53 @@ class Shift:
             blockers.append(Blocker('crew_' + team.phase.value, crew))
         return (blockers + self._isolation_blockers(state, team.sections)
                 + self._claims(state, team.sections, permit=permit)
-                + self._evidence_blockers(state, team.sections, permit))
+                + self._evidence_blockers(state, team.sections, permit)
+                + self._tool_blockers(state, crew, team))
 
     def entry_blockers(self, permit, crew, cutoff=None):
         return tuple(sorted(set(self._entry_blockers(self.snapshot(cutoff), permit, crew))))
 
-    def enter(self, at, permit, crew):
+    def enter(self, at, permit, crew, alternatives=()):
+        alternatives = tuple(alternatives)
         with self._change(at, 'crew_entered', permit, crew) as state:
             require_clear(self._entry_blockers(state, permit, crew))
             team = state.permits[permit].crews[crew]
+            if self.physical_tools:
+                assignment, kept = self._choose(state, permit, crew, team,
+                                                alternatives)
+                slots = tuple(zip(ToolStore.slots(team.tools), assignment))
+                if slots:
+                    state.tools.issue(permit, crew, slots)
+                team.issued = slots
+                state.tools.preserved[(permit, crew)] = frozenset(kept)
             team.phase = CrewPhase.ON_SITE
             self._invalidate(state, team.sections)
             for name in team.sections:
                 state.sections[name].pending_handover.add(permit)
+
+    def preserved_alternatives(self, permit, crew, cutoff=None):
+        """Alternatives that could still be fitted after this crew entered."""
+        state = self.snapshot(cutoff)
+        return state.tools.preserved.get((permit, crew), frozenset())
+
+    def issued_slots(self, permit, crew, cutoff=None):
+        """The exact category/serial pair issued to every tool slot."""
+        state = self.snapshot(cutoff)
+        return tuple(state.permits[permit].crews[crew].issued)
+
+    def issued_tools(self, permit, crew, cutoff=None):
+        """Category -> serials for every tool slot this crew actually holds."""
+        state = self.snapshot(cutoff)
+        return dict(state.permits[permit].crews[crew].issued_tools)
+
+    def tool_assignments(self, cutoff=None):
+        """The public serial ledger: permit, crew, category and serial."""
+        state = self.snapshot(cutoff)
+        return dict(state.tools.by_serial)
+
+    def free_tools(self, cutoff=None):
+        """Serial numbers of instruments not held by any crew."""
+        return self.snapshot(cutoff).tools.available()
 
     def begin_handover(self, at, permit):
         with self._change(at, 'handover_started', permit) as state:
@@ -147,14 +263,29 @@ class Shift:
 
     def clear_crew(self, at, permit, crew, returned_tools, evidence):
         require_evidence(evidence)
-        returned_tools = inventory(returned_tools)
+        if not self.physical_tools:
+            returned_tools = inventory(returned_tools)
         with self._change(at, 'crew_cleared', permit, crew, evidence=evidence) as state:
             candidate = state.permits[permit]
             team = candidate.crews[crew]
             if team.phase != CrewPhase.ON_SITE:
                 raise Blocked([Blocker('crew_not_on_site', crew)])
-            if returned_tools != team.tools:
-                raise Blocked([Blocker('tool_inventory_mismatch', crew)])
+            blockers = []
+            if self.physical_tools:
+                # A physical return must name the instruments themselves.
+                # A category/count inventory, or a free instrument of the
+                # right category, cannot stand in for the original stock.
+                if not team.tools:
+                    if state.tools.returned_serials(returned_tools) != ():
+                        blockers.append(Blocker('tool_serial_mismatch', crew))
+                elif state.tools.verify_return(permit, crew, returned_tools) is None:
+                    blockers.append(Blocker('tool_serial_mismatch', crew))
+            elif returned_tools != team.tools:
+                blockers.append(Blocker('tool_inventory_mismatch', crew))
+            require_clear(blockers)
+            if self.physical_tools and team.tools:
+                state.tools.release(permit, crew)
+            team.issued = ()
             team.phase = CrewPhase.CLEARED
             self._invalidate(state, team.sections)
 
